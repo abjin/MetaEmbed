@@ -121,6 +121,72 @@ def encode_beir(ev, ds, batch_size: int) -> Dict:
     }
 
 
+def _unwrap_lastqwen(model):
+    # check the class, not the instance: PEFT wrappers forward unknown attributes to the
+    # wrapped model, so hasattr(wrapper, "inner_forward") is True on them too
+    m = model
+    for _ in range(5):
+        if hasattr(type(m), "inner_forward"):
+            return m
+        m = m.base_model if hasattr(type(m), "get_base_model") else m.model
+    raise ValueError("no LastQwen2_5 (inner_forward) inside the given model")
+
+
+class VisualFeatureCapture:
+    """While active, every doc forward of the LastQwen2_5 inside `model` also records pooled hidden
+    states of the page's image tokens: mean and max over image tokens at the last layer (after the
+    final norm) and at a middle decoder layer, plus the number of image tokens. Forwards are recorded
+    in call order, which is dataset order for a one-process DataLoader without shuffling.
+
+        with VisualFeatureCapture(app.model) as cap:
+            p_emb = encode_passages(ev, corpus, batch_size)
+        feats, n_img = cap.result()   # [N, 4, H] (last_mean, last_max, mid_mean, mid_max), [N]
+    """
+
+    def __init__(self, model, mid_layer: Optional[int] = None):
+        self.lm = _unwrap_lastqwen(model)
+        self.mid = mid_layer if mid_layer is not None else len(self.lm.model.layers) // 2
+        self.feats, self.counts = [], []
+        self._ids = None
+
+    def __enter__(self):
+        lm, cap = self.lm, self
+        orig = lm.inner_forward
+
+        def inner_forward(*args, **kwargs):
+            cap._ids = kwargs.get("input_ids")
+            return orig(*args, **kwargs)
+
+        def hook(module, args, kwargs, output):
+            hs = getattr(output, "hidden_states", None)
+            if hs is None or cap._ids is None:
+                return
+            mask = cap._ids == lm.config.image_token_id  # [B, T]
+            n = mask.sum(dim=1)
+            if not bool((n > 0).all()):
+                return  # query forwards (no image) are not recorded
+            m = mask.unsqueeze(-1)
+            pooled = []
+            for h in (hs[-1], hs[self.mid]):
+                h = h.float()
+                pooled.append((h * m).sum(dim=1) / n.unsqueeze(-1))
+                pooled.append(h.masked_fill(~m, float("-inf")).amax(dim=1))
+            cap.feats.append(torch.stack(pooled, dim=1).to("cpu", CACHE_DTYPE))
+            cap.counts.append(n.cpu())
+
+        lm.inner_forward = inner_forward
+        self._hook = lm.model.register_forward_hook(hook, with_kwargs=True)
+        return self
+
+    def __exit__(self, *exc):
+        self._hook.remove()
+        del self.lm.inner_forward  # back to the class method
+        return False
+
+    def result(self):
+        return torch.cat(self.feats), torch.cat(self.counts)
+
+
 # ---------------------------------------------------------------------------------------------
 # scoring (GPU optional)
 # ---------------------------------------------------------------------------------------------

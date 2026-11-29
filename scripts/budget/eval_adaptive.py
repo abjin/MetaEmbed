@@ -3,7 +3,8 @@
 For each model (cached embeddings + trained BudgetPredictor) and each ViDoRe set:
   fixed      every doc keeps b tokens, b in {1,4,8,16,64}
   uniform    each doc draws b uniformly (fixed seed 0; same draw as the mrl_16_mixed eval)
-  predictor  each doc keeps the smallest b whose predicted sufficiency >= tau (sweep tau)
+  predictor  each doc keeps the smallest b whose sufficiency >= tau (sweep tau); sufficiency comes
+             from a trained predictor or from bank_needs.py (training-free, pseudo-queries)
   matched    the predictor's budgets shuffled across docs (same budget histogram), mean of
              --seeds shuffles: isolates the value of choosing *which* docs get more tokens
   oracle     approximate reference that uses the test qrels: each relevant doc gets the
@@ -25,7 +26,9 @@ import os
 import numpy as np
 import torch
 
-from colpali_engine.models.budget_predictor import PRED_BUDGETS, BudgetPredictor, choose_budgets
+from sklearn.metrics import roc_auc_score
+
+from colpali_engine.models.budget_predictor import PRED_BUDGETS, BudgetPredictor, choose_budgets, visual_extra
 from colpali_engine.utils.offline_eval import (
     BUDGETS,
     assigned_scores,
@@ -75,8 +78,33 @@ def evaluate(S, doc_budgets, data):
     return {k: m[k] for k in METRICS} | {"avg_tokens": float(doc_budgets.float().mean())}
 
 
-def run_model(tag, cache_dir, predictor_path, ref_dir, taus, seeds, device):
-    pred = load_predictor(predictor_path, device)
+def relevant_mask(data):
+    pid2idx = {p: i for i, p in enumerate(data["passage_ids"])}
+    rel = torch.zeros(len(pid2idx), dtype=torch.bool)
+    for m in data["qrels"].values():
+        for pid, r in m.items():
+            if r > 0 and pid in pid2idx:
+                rel[pid2idx[pid]] = True
+    return rel
+
+
+def doc_probs(source, pred, data, cache_dir, device):
+    """[Np, 4] sufficiency probabilities for one ViDoRe corpus, from a trained predictor or from
+    precomputed bank-based needs (bank_needs.py)."""
+    if pred is None:
+        suff = torch.load(os.path.join(source, "bank_needs_vidore", f"{data['name']}.pt"))["suff"].float()
+        return suff.cummax(dim=1).values
+    extra = None
+    if pred.config.get("extra_dim", 0):
+        f = torch.load(os.path.join(cache_dir, "vidore_feats", f"{data['name']}.pt"))
+        extra = visual_extra(f["feats"], f["n_img"])
+    return pred.sufficiency(data["p_emb"], extra)
+
+
+def run_model(tag, cache_dir, source, ref_dir, taus, seeds, device):
+    """source: a predictor.pt, or a directory with bank_needs_vidore/ (training-free selector)."""
+    pred = load_predictor(source, device) if source.endswith(".pt") else None
+    auc_probs, auc_need = [], []
     ref = {}
     if ref_dir:
         for v in ("v1", "v2"):
@@ -88,7 +116,7 @@ def run_model(tag, cache_dir, predictor_path, ref_dir, taus, seeds, device):
         data = torch.load(path)
         name, n_docs = data["name"], data["p_emb"].size(0)
         S = prefix_scores(data["q_emb"], data["p_emb"], device=device)
-        probs = pred.sufficiency(data["p_emb"])
+        probs = doc_probs(source, pred, data, cache_dir, device)
         res = {"group": data["group"], "n_docs": n_docs, "n_queries": len(data["query_ids"]),
                "pred_prob_mean": {str(b): float(probs[:, k].mean()) for k, b in enumerate(PRED_BUDGETS)}}
         res["fixed"] = {str(b): evaluate(S, torch.full((n_docs,), b), data) for b in BUDGETS}
@@ -110,12 +138,20 @@ def run_model(tag, cache_dir, predictor_path, ref_dir, taus, seeds, device):
             res["matched"].append({k: float(np.mean([x[k] for x in shuffled])) for k in shuffled[0]} | {"tau": tau})
         orc = oracle_budgets(S, data["query_ids"], data["passage_ids"], data["qrels"])
         res["oracle"] = evaluate(S, orc, data) | {"hist": {str(b): float((orc == b).float().mean()) for b in BUDGETS}}
+        rel = relevant_mask(data)
+        auc_probs.append(probs[rel])
+        auc_need.append(orc[rel])
         out[name] = res
         chk = res.get("ref_check", {})
         print(f"[{tag}] {name}: fixed64 {res['fixed']['64']['ndcg_at_5']:.4f} uniform {res['uniform']['ndcg_at_5']:.4f} "
               f"oracle {res['oracle']['ndcg_at_5']:.4f}@{res['oracle']['avg_tokens']:.1f}tok "
               f"| ref {json.dumps(chk)}", flush=True)
-    return out
+    # how well the per-doc probabilities rank docs by their oracle need, pooled over all test docs
+    # that have relevant queries (label: oracle need <= b)
+    P, N = torch.cat(auc_probs), torch.cat(auc_need)
+    auc = {str(b): float(roc_auc_score((N <= b).numpy(), P[:, k].numpy())) for k, b in enumerate(PRED_BUDGETS)}
+    print(f"[{tag}] AUC vs oracle need on relevant test docs: {auc}", flush=True)
+    return out, auc
 
 
 def macro(results, group, getter):
@@ -145,19 +181,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_dir")
     ap.add_argument("--model", action="append", required=True,
-                    help="tag=<emb_cache_dir>:<predictor.pt>[:<eval_checkpoints dir>]")
+                    help="tag=<emb_cache_dir>:<predictor.pt | bank-needs dir>[:<eval_checkpoints dir>]")
     ap.add_argument("--seeds", type=int, default=5)
     args = ap.parse_args()
     device = "cuda"
     os.makedirs(args.out_dir, exist_ok=True)
     taus = DEFAULT_TAUS
-    all_results = {}
+    all_results, aucs = {}, {}
     for spec in args.model:
         tag, rest = spec.split("=", 1)
         parts = rest.split(":")
-        all_results[tag] = run_model(tag, parts[0], parts[1], parts[2] if len(parts) > 2 else None, taus, args.seeds, device)
+        all_results[tag], aucs[tag] = run_model(tag, parts[0], parts[1], parts[2] if len(parts) > 2 else None,
+                                                taus, args.seeds, device)
     with open(os.path.join(args.out_dir, "adaptive_results.json"), "w") as f:
-        json.dump({"taus": taus, "results": all_results}, f, indent=1)
+        json.dump({"taus": taus, "results": all_results, "auc_vs_oracle": aucs}, f, indent=1)
     rows = summarize(all_results, taus)
     with open(os.path.join(args.out_dir, "adaptive_summary.csv"), "w", newline="") as f:
         w = csv.writer(f)

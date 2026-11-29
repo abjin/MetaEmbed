@@ -8,7 +8,9 @@ below top-5 even with 64 tokens are dropped (their budget does not change nDCG@5
 
 Usage:
     PYTHONPATH=$PWD CUDA_VISIBLE_DEVICES=4 .venv/bin/python scripts/budget/train_predictor.py \
-        <emb_cache_dir (with train/shard_*.pt)> <out_dir>
+        <emb_cache_dir (with train/shard_*.pt)> <out_dir> [--targets bank --bank-needs <pt>] [--features]
+--targets bank trains on the soft multi-query targets of bank_needs.py instead of the one-query
+labels; --features adds the pooled image-token states of cache_doc_features.py as input.
 Writes <out_dir>/predictor.pt, labels.pt and label_stats.json / train_log.json.
 """
 
@@ -22,7 +24,7 @@ import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 
-from colpali_engine.models.budget_predictor import PRED_BUDGETS, BudgetPredictor
+from colpali_engine.models.budget_predictor import PRED_BUDGETS, BudgetPredictor, visual_extra
 from colpali_engine.utils.offline_eval import BUDGETS, prefix_scores
 
 TOP_K = 5
@@ -98,10 +100,22 @@ def auc_per_budget(probs, y):
     return out
 
 
+def load_train_features(cache_dir):
+    paths = sorted(glob.glob(os.path.join(cache_dir, "train_feats", "shard_*.pt")),
+                   key=lambda p: int(re.search(r"shard_(\d+)", p).group(1)))
+    assert paths, f"no train_feats shards in {cache_dir} (run cache_doc_features.py)"
+    parts = [torch.load(p) for p in paths]
+    return visual_extra(torch.cat([x["feats"] for x in parts]), torch.cat([x["n_img"] for x in parts]))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cache_dir")
     ap.add_argument("out_dir")
+    ap.add_argument("--targets", choices=("single", "bank"), default="single",
+                    help="single: one-query labels; bank: soft labels from bank_needs.py")
+    ap.add_argument("--bank-needs", default=None, help="bank_needs_train.pt (for --targets bank)")
+    ap.add_argument("--features", action="store_true", help="also feed pooled image-token states")
     ap.add_argument("--pool", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=30)
@@ -126,18 +140,28 @@ def main():
     with open(os.path.join(args.out_dir, "label_stats.json"), "w") as f:
         json.dump(stats, f, indent=2)
 
-    # train / val split over kept training pairs; held-out rows are only evaluated
-    train_pool = np.where(keep.numpy() & ~held)[0]
-    perm = np.random.default_rng(args.seed).permutation(train_pool)
+    if args.targets == "bank":
+        targets = torch.load(args.bank_needs)["suff"].float()
+        usable = np.ones(len(held), dtype=bool)  # every doc has bank-based targets
+    else:
+        targets = y
+        usable = keep.numpy()
+    extra = load_train_features(args.cache_dir) if args.features else None
+
+    # train / val split over usable training docs; held-out rows are only evaluated
+    perm = np.random.default_rng(args.seed).permutation(np.where(usable & ~held)[0])
     n_val = len(perm) // 10
     val_idx, tr_idx = perm[:n_val], perm[n_val:]
+    # AUC is always measured against the single-query labels (kept pairs), so variants compare
+    val_eval = val_idx[keep.numpy()[val_idx]]
     ho_idx = np.where(keep.numpy() & held)[0]
     X = data["pos_emb"]
-    model = BudgetPredictor(dim=X.size(-1), num_tokens=X.size(1)).to(device)
+    model = BudgetPredictor(dim=X.size(-1), num_tokens=X.size(1), extra_dim=extra.size(1) if extra is not None else 0).to(device)
     with torch.no_grad():
         model.center.copy_(X[tr_idx].float().mean(dim=(0, 1)).to(device))
-    X_tr = X[tr_idx].to(device)
-    Y_tr = y[tr_idx].to(device)
+    X_tr, T_tr = X[tr_idx].to(device), targets[tr_idx].to(device)
+    E_tr = extra[tr_idx].to(device) if extra is not None else None
+    sub = lambda idx: extra[idx] if extra is not None else None  # noqa: E731
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     lossf = torch.nn.BCEWithLogitsLoss()
     best, best_state, bad, log = float("inf"), None, 0, []
@@ -147,16 +171,17 @@ def main():
         tot = 0.0
         for i in range(0, len(order), args.batch_size):
             b = order[i : i + args.batch_size]
-            loss = lossf(model(X_tr[b]), Y_tr[b])
+            loss = lossf(model(X_tr[b], E_tr[b] if E_tr is not None else None), T_tr[b])
             opt.zero_grad()
             loss.backward()
             opt.step()
             tot += loss.item() * len(b)
         model.eval()
-        pv = model.sufficiency(X[val_idx])
+        pv = model.sufficiency(X[val_idx], sub(val_idx))
         with torch.no_grad():
-            vloss = torch.nn.functional.binary_cross_entropy(pv.clamp(1e-6, 1 - 1e-6), y[val_idx]).item()
-        rec = {"epoch": ep, "train_loss": tot / len(tr_idx), "val_loss": vloss, "val_auc": auc_per_budget(pv, y[val_idx])}
+            vloss = torch.nn.functional.binary_cross_entropy(pv.clamp(1e-6, 1 - 1e-6), targets[val_idx]).item()
+        pe = model.sufficiency(X[val_eval], sub(val_eval))
+        rec = {"epoch": ep, "train_loss": tot / len(tr_idx), "val_loss": vloss, "val_auc_single": auc_per_budget(pe, y[val_eval])}
         log.append(rec)
         print(json.dumps(rec), flush=True)
         if vloss < best - 1e-4:
@@ -168,8 +193,9 @@ def main():
                 break
     model.load_state_dict(best_state)
     model.eval()
-    final = {"val_auc": auc_per_budget(model.sufficiency(X[val_idx]), y[val_idx]),
-             "held_out_auc": auc_per_budget(model.sufficiency(X[ho_idx]), y[ho_idx]) if len(ho_idx) else None,
+    final = {"targets": args.targets, "features": args.features,
+             "val_auc_single": auc_per_budget(model.sufficiency(X[val_eval], sub(val_eval)), y[val_eval]),
+             "held_out_auc_single": auc_per_budget(model.sufficiency(X[ho_idx], sub(ho_idx)), y[ho_idx]) if len(ho_idx) else None,
              "n_train": len(tr_idx), "n_val": len(val_idx), "n_held_out": len(ho_idx)}
     print("final", json.dumps(final), flush=True)
     torch.save({"state_dict": best_state, "config": model.config, "final": final, "label_stats": stats},
